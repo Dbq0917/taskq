@@ -22,12 +22,15 @@ func (RateLimitError) Delay() time.Duration {
 func Example_customRateLimit() {
 	start := time.Now()
 	q := memqueue.NewQueue(&taskq.QueueOptions{
-		Name: "test",
+		Name:    "test",
+		Storage: taskq.NewLocalStorage(),
 	})
+	done := make(chan struct{}, 2)
 	task := taskq.RegisterTask(&taskq.TaskOptions{
 		Name: "Example_customRateLimit",
 		Handler: func() error {
 			fmt.Println("retried in", timeSince(start))
+			done <- struct{}{}
 			return RateLimitError("calm down")
 		},
 		RetryLimit: 2,
@@ -37,7 +40,10 @@ func Example_customRateLimit() {
 	ctx := context.Background()
 	q.Add(task.WithArgs(ctx))
 
-	// Wait for all messages to be processed.
+	// Wait for both attempts while the queue is running.
+	for i := 0; i < 2; i++ {
+		<-done
+	}
 	_ = q.Close()
 
 	// Output: retried in 0s

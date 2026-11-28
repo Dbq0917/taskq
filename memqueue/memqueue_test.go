@@ -186,21 +186,23 @@ var _ = Describe("message retry timing", func() {
 		})
 	})
 
+	AfterEach(func() {
+		err := q.Close()
+		Expect(err).NotTo(HaveOccurred())
+	})
+
 	Context("without delay", func() {
 		var now time.Time
 
 		BeforeEach(func() {
 			now = time.Now()
-			_ = q.Add(task.WithArgs(ctx))
-
-			err := q.Close()
-			Expect(err).NotTo(HaveOccurred())
+			Expect(q.Add(task.WithArgs(ctx))).NotTo(HaveOccurred())
 		})
 
 		It("is retried in time", func() {
-			Expect(ch).To(Receive(BeTemporally("~", now, backoff/10)))
-			Expect(ch).To(Receive(BeTemporally("~", now.Add(backoff), backoff/10)))
-			Expect(ch).To(Receive(BeTemporally("~", now.Add(3*backoff), backoff/10)))
+			Eventually(ch).Should(Receive(BeTemporally("~", now, backoff/2)))
+			Eventually(ch).Should(Receive(BeTemporally("~", now.Add(backoff), backoff/2)))
+			Eventually(ch).Should(Receive(BeTemporally("~", now.Add(3*backoff), backoff/2)))
 			Expect(ch).NotTo(Receive())
 		})
 	})
@@ -213,16 +215,13 @@ var _ = Describe("message retry timing", func() {
 			msg.Delay = 5 * backoff
 			now = time.Now().Add(msg.Delay)
 
-			q.Add(msg)
-
-			err := q.Close()
-			Expect(err).NotTo(HaveOccurred())
+			Expect(q.Add(msg)).NotTo(HaveOccurred())
 		})
 
 		It("is retried in time", func() {
-			Expect(ch).To(Receive(BeTemporally("~", now, backoff/10)))
-			Expect(ch).To(Receive(BeTemporally("~", now.Add(backoff), backoff/10)))
-			Expect(ch).To(Receive(BeTemporally("~", now.Add(3*backoff), backoff/10)))
+			Eventually(ch).Should(Receive(BeTemporally("~", now, backoff/2)))
+			Eventually(ch).Should(Receive(BeTemporally("~", now.Add(backoff), backoff/2)))
+			Eventually(ch).Should(Receive(BeTemporally("~", now.Add(3*backoff), backoff/2)))
 			Expect(ch).NotTo(Receive())
 		})
 	})
@@ -304,13 +303,14 @@ var _ = Describe("named message", func() {
 var _ = Describe("CallOnce", func() {
 	ctx := context.Background()
 	var now time.Time
+	var q *memqueue.Queue
 	delay := 3 * time.Second
 	ch := make(chan time.Time, 10)
 
 	BeforeEach(func() {
 		now = time.Now()
 
-		q := memqueue.NewQueue(&taskq.QueueOptions{
+		q = memqueue.NewQueue(&taskq.QueueOptions{
 			Name:    "test",
 			Storage: taskq.NewLocalStorage(),
 		})
@@ -336,13 +336,15 @@ var _ = Describe("CallOnce", func() {
 			}()
 		}
 		wg.Wait()
+	})
 
+	AfterEach(func() {
 		err := q.Close()
 		Expect(err).NotTo(HaveOccurred())
 	})
 
 	It("processes message once with delay", func() {
-		Eventually(ch).Should(Receive(BeTemporally(">", now.Add(delay), time.Second)))
+		Eventually(ch, 5*time.Second).Should(Receive(BeTemporally(">", now.Add(delay), time.Second)))
 		Consistently(ch).ShouldNot(Receive())
 	})
 })

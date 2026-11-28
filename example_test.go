@@ -26,12 +26,15 @@ func timeSinceCeil(start time.Time) time.Duration {
 func Example_retryOnError() {
 	start := time.Now()
 	q := memqueue.NewQueue(&taskq.QueueOptions{
-		Name: "test",
+		Name:    "test",
+		Storage: taskq.NewLocalStorage(),
 	})
+	done := make(chan struct{}, 3)
 	task := taskq.RegisterTask(&taskq.TaskOptions{
 		Name: "Example_retryOnError",
 		Handler: func() error {
 			fmt.Println("retried in", timeSince(start))
+			done <- struct{}{}
 			return errors.New("fake error")
 		},
 		RetryLimit: 3,
@@ -41,7 +44,11 @@ func Example_retryOnError() {
 	ctx := context.Background()
 	q.Add(task.WithArgs(ctx))
 
-	// Wait for all messages to be processed.
+	// Wait for all retries while the queue is running; closing cancels
+	// pending delayed deliveries instead of waiting for them.
+	for i := 0; i < 3; i++ {
+		<-done
+	}
 	_ = q.Close()
 
 	// Output: retried in 0s
@@ -52,12 +59,15 @@ func Example_retryOnError() {
 func Example_messageDelay() {
 	start := time.Now()
 	q := memqueue.NewQueue(&taskq.QueueOptions{
-		Name: "test",
+		Name:    "test",
+		Storage: taskq.NewLocalStorage(),
 	})
+	done := make(chan struct{}, 1)
 	task := taskq.RegisterTask(&taskq.TaskOptions{
 		Name: "Example_messageDelay",
 		Handler: func() {
 			fmt.Println("processed with delay", timeSince(start))
+			done <- struct{}{}
 		},
 	})
 
@@ -66,7 +76,8 @@ func Example_messageDelay() {
 	msg.Delay = time.Second
 	_ = q.Add(msg)
 
-	// Wait for all messages to be processed.
+	// Wait for the delayed delivery while the queue is running.
+	<-done
 	_ = q.Close()
 
 	// Output: processed with delay 1s
@@ -101,13 +112,16 @@ func Example_rateLimit() {
 func Example_once() {
 	q := memqueue.NewQueue(&taskq.QueueOptions{
 		Name:      "test",
+		Storage:   taskq.NewLocalStorage(),
 		Redis:     redisRing(),
 		RateLimit: redis_rate.PerSecond(1),
 	})
+	done := make(chan struct{}, 10)
 	task := taskq.RegisterTask(&taskq.TaskOptions{
 		Name: "Example_once",
 		Handler: func(name string) {
 			fmt.Println("hello", name)
+			done <- struct{}{}
 		},
 	})
 
@@ -120,7 +134,8 @@ func Example_once() {
 		_ = q.Add(msg)
 	}
 
-	// Wait for all messages to be processed.
+	// Wait for the deduped delivery while the queue is running.
+	<-done
 	_ = q.Close()
 
 	// Output: hello world

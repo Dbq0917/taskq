@@ -18,23 +18,33 @@ type scheduler struct {
 	timerMap  map[*taskq.Message]*time.Timer
 }
 
+func newScheduler() scheduler {
+	return scheduler{
+		timerMap: make(map[*taskq.Message]*time.Timer),
+	}
+}
+
 func (q *scheduler) Schedule(msg *taskq.Message, fn func()) {
 	q.timerLock.Lock()
-	defer q.timerLock.Unlock()
 
 	timer := time.AfterFunc(msg.Delay, func() {
-		// Remove our entry from the map
 		q.timerLock.Lock()
-		delete(q.timerMap, msg)
+		_, ok := q.timerMap[msg]
+		if ok {
+			delete(q.timerMap, msg)
+		}
 		q.timerLock.Unlock()
 
+		// The entry was removed by Remove/Purge/Close, which has already
+		// balanced the message bookkeeping and must not be touched again.
+		if !ok {
+			return
+		}
 		fn()
 	})
 
-	if q.timerMap == nil {
-		q.timerMap = make(map[*taskq.Message]*time.Timer)
-	}
 	q.timerMap[msg] = timer
+	q.timerLock.Unlock()
 }
 
 func (q *scheduler) Remove(msg *taskq.Message) {
@@ -48,17 +58,17 @@ func (q *scheduler) Remove(msg *taskq.Message) {
 	}
 }
 
+// Purge cancels every pending timer and returns the number of cancelled
+// messages so the caller can balance the queue bookkeeping exactly once.
 func (q *scheduler) Purge() int {
 	q.timerLock.Lock()
 	defer q.timerLock.Unlock()
 
-	// Stop all delayed items
-	for _, timer := range q.timerMap {
-		timer.Stop()
-	}
-
 	n := len(q.timerMap)
-	q.timerMap = nil
+	for msg, timer := range q.timerMap {
+		timer.Stop()
+		delete(q.timerMap, msg)
+	}
 
 	return n
 }
@@ -76,6 +86,11 @@ type Queue struct {
 
 	sync    bool
 	noDelay bool
+
+	// closeMu guards queue state transitions together with every wg
+	// mutation, so Add can never race with the negative accounting done
+	// by Close/Purge and drive the WaitGroup counter below zero.
+	closeMu sync.Mutex
 
 	wg       sync.WaitGroup
 	consumer *taskq.Consumer
@@ -95,7 +110,8 @@ func NewQueueMaybeConsumer(startConsumer bool, opt *taskq.QueueOptions) *Queue {
 	opt.Init()
 
 	q := &Queue{
-		opt: opt,
+		opt:       opt,
+		scheduler: newScheduler(),
 	}
 
 	q.consumer = taskq.NewConsumer(q)
@@ -139,19 +155,45 @@ func (q *Queue) Close() error {
 
 // CloseTimeout closes the queue waiting for pending messages to be processed.
 func (q *Queue) CloseTimeout(timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+
+	q.closeMu.Lock()
 	if !atomic.CompareAndSwapInt32(&q._state, stateRunning, stateClosing) {
+		q.closeMu.Unlock()
 		return fmt.Errorf("taskq: %s is already closed", q)
 	}
-	err := q.WaitTimeout(timeout)
+	q.closeMu.Unlock()
+
+	// 1. Reject new messages (Add checks the state before touching wg).
+	// 2. Cancel delayed messages held by timers. They never reached the
+	//    consumer, so their bookkeeping is settled here instead of being
+	//    re-delivered while we are shutting down.
+	q.closeMu.Lock()
+	q.wg.Add(-q.scheduler.Purge())
+	q.closeMu.Unlock()
+
+	// 3. Stop delivery: fetchers exit first, then workers drain the
+	//    messages they have already started. Messages still buffered when
+	//    the workers exit are unstarted and are settled by Purge below.
+	if err := q.consumer.StopTimeout(time.Until(deadline)); err != nil {
+		internal.Logger.Printf("taskq: %s consumer stop failed: %s", q, err)
+	}
+
+	// 4. Settle anything that was buffered but never processed. At this
+	//    point no worker or timer can touch these messages anymore.
+	q.closeMu.Lock()
+	if err := q.purgeLocked(); err != nil {
+		internal.Logger.Printf("taskq: %s purge failed: %s", q, err)
+	}
+	q.closeMu.Unlock()
 
 	if !atomic.CompareAndSwapInt32(&q._state, stateClosing, stateClosed) {
 		panic("not reached")
 	}
 
-	_ = q.consumer.StopTimeout(timeout)
-	_ = q.Purge()
-
-	return err
+	// 5. Everything that could still be in flight has either finished and
+	//    balanced wg itself or been settled above, so this returns at once.
+	return q.WaitTimeout(time.Until(deadline))
 }
 
 func (q *Queue) WaitTimeout(timeout time.Duration) error {
@@ -176,7 +218,10 @@ func (q *Queue) Len() (int, error) {
 
 // Add adds message to the queue.
 func (q *Queue) Add(msg *taskq.Message) error {
-	if q.closed() {
+	q.closeMu.Lock()
+	defer q.closeMu.Unlock()
+
+	if !q.running() {
 		return fmt.Errorf("taskq: %s is closed", q)
 	}
 	if msg.TaskName == "" {
@@ -187,7 +232,11 @@ func (q *Queue) Add(msg *taskq.Message) error {
 		return nil
 	}
 	q.wg.Add(1)
-	return q.enqueueMessage(msg)
+	err := q.enqueueMessage(msg)
+	if err != nil {
+		q.wg.Done()
+	}
+	return err
 }
 
 func (q *Queue) enqueueMessage(msg *taskq.Message) error {
@@ -202,9 +251,9 @@ func (q *Queue) enqueueMessage(msg *taskq.Message) error {
 
 	if msg.Delay > 0 {
 		q.scheduler.Schedule(msg, func() {
-			// If the queue closed while we were waiting, just return
+			// If the queue started closing while we were waiting, just
+			// return. Close/Purge already settled the bookkeeping.
 			if q.closed() {
-				q.wg.Done()
 				return
 			}
 			msg.Delay = 0
@@ -245,19 +294,28 @@ func (q *Queue) DeleteBatch(msgs []*taskq.Message) error {
 }
 
 func (q *Queue) Purge() error {
-	// Purge any messages already in the consumer
-	err := q.consumer.Purge()
+	q.closeMu.Lock()
+	defer q.closeMu.Unlock()
+	return q.purgeLocked()
+}
 
-	numPurged := q.scheduler.Purge()
-	for i := 0; i < numPurged; i++ {
-		q.wg.Done()
-	}
+// purgeLocked cancels pending timers and discards buffered messages.
+// Consumer callbacks (Delete) balance wg without taking closeMu, so the
+// caller must hold closeMu while the wg counter is being adjusted here.
+func (q *Queue) purgeLocked() error {
+	// Cancel delayed messages first and settle their bookkeeping.
+	q.wg.Add(-q.scheduler.Purge())
 
-	return err
+	// Then discard messages that were buffered but never started.
+	return q.consumer.Purge()
 }
 
 func (q *Queue) closed() bool {
-	return atomic.LoadInt32(&q._state) == stateClosed
+	return !q.running()
+}
+
+func (q *Queue) running() bool {
+	return atomic.LoadInt32(&q._state) == stateRunning
 }
 
 func (q *Queue) isDuplicate(msg *taskq.Message) bool {
